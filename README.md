@@ -35,11 +35,49 @@ is customizable: `Shift+K`/`Shift+J` on a tool moves it up/down, saved immediate
 `menu_order.json` (e.g. move a DB manager into slot 1 if that's what you
 reach for first).
 
-## Build & run
+## Install
+
+A prebuilt binary for Linux x86_64 / aarch64 is attached to every
+[release](https://github.com/0r1k/admintoolkit/releases) (OpenSSL compiled
+in, nothing else to install). The link always points at the latest one:
 
 ```bash
-cargo build --release
+mkdir -p ~/.local/bin
+curl -fLo ~/.local/bin/atk https://github.com/0r1k/admintoolkit/releases/latest/download/atk-linux-$(uname -m)
+chmod +x ~/.local/bin/atk
+atk
+```
+
+## Update
+
+```bash
+atk update
+```
+
+Checks the latest GitHub release, shows what's new and asks `[Y/n]`; the
+binary is replaced in place (wherever `atk` is installed) after its SHA-256
+checksum is verified. If it lives somewhere you can't write to (e.g.
+`/usr/local/bin`), run `sudo atk update`.
+
+- `atk update -y` — don't ask
+- `atk update --force` — reinstall even if the latest version is installed
+- `atk check-updates` — only check
+- `atk --version` — the installed version
+
+On every launch the home menu checks for a new release in the background
+(silently skipped when offline). If there is one, the banner shows
+`Update available` — press `u` to close atk and run the update in the same
+terminal. `ATK_NO_UPDATE_CHECK=1` turns the check off.
+
+A binary built from source (`./target/release/atk`) is not self-updated —
+use `git pull && make release` for it.
+
+## Build from source
+
+```bash
+cargo build --release      # needs OpenSSL headers: openssl-devel / libssl-dev
 ./target/release/atk
+make install               # copies it to ~/.local/bin/atk
 ```
 
 ## Config
@@ -361,6 +399,7 @@ Every screen follows the same pattern:
 | `Ctrl+↑` / `Ctrl+↓` | Scroll the History panel |
 | `F9` / `Shift+F9` | Cycle the color theme forward / backward (see Themes below) |
 | `F12` | Toggle mouse capture on/off (see Mouse support below) |
+| `u` | On the home menu, when a new release is available: quit and run `atk update` |
 
 The SSH Server Manager's server list has its own richer keymap (`F1`
 Servers / `F2` Tags, then on a row): `Enter` connect, `a` add, `e` edit,
@@ -420,6 +459,25 @@ than hand-tuning each theme individually.
 
 The choice is saved to `theme.json` the moment you cycle it — no separate
 save step — and reloaded on the next launch.
+
+## Releasing
+
+```bash
+# 1. bump the version in Cargo.toml: version = "1.1.0"
+cargo build                # refreshes Cargo.lock
+# 2. commit and push
+git commit -am "atk 1.1"
+git push
+# 3. tag = the version with a v (v1.1 and v1.1.0 both match 1.1.0)
+git tag v1.1
+git push origin v1.1
+```
+
+[release.yml](.github/workflows/release.yml) checks that the tag matches
+`Cargo.toml`, runs the tests, builds the x86_64 and aarch64 binaries,
+smoke-tests them and publishes the release with notes generated from the
+commits (editable on the release page). After that `atk update` offers the
+new version and the install link points at it.
 
 ## Why one binary
 

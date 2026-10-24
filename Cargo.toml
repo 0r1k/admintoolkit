@@ -1,6 +1,6 @@
 [package]
 name = "admin-toolkit"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
 description = "Swiss-army-knife TUI toolkit for sysadmins: SSH user provisioning, DataBase user management, GoDaddy DNS management"
 authors = ["or1k.net"]
@@ -30,6 +30,11 @@ postgres = "0.19"
 toml = "0.8"
 serde_yaml = "0.9"
 roxmltree = "0.20"
+
+[features]
+# Release builds (.github/workflows/release.yml) compile OpenSSL into the
+# binary, so it runs regardless of the libssl version installed.
+vendored-openssl = ["ssh2/vendored-openssl"]
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

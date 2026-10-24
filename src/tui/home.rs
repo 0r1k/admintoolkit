@@ -217,11 +217,13 @@ fn save_order(order: &[Screen]) {
 pub struct HomeState {
     pub selected: usize,
     order: Vec<Screen>,
+    /// A newer release version, once the startup check finds one.
+    pub update: Option<String>,
 }
 
 impl HomeState {
     pub fn new() -> Self {
-        Self { selected: 0, order: load_order() }
+        Self { selected: 0, order: load_order(), update: None }
     }
 
     fn item(&self, screen: Screen) -> &'static HomeItem {
@@ -322,7 +324,7 @@ pub fn draw(f: &mut Frame, state: &HomeState, area: Rect) {
         ])
         .split(area);
 
-    let banner = vec![
+    let mut banner = vec![
         Line::from(Span::styled(
             "atk — Admin Toolkit",
             Style::default().fg(title_color()).add_modifier(Modifier::BOLD),
@@ -331,8 +333,17 @@ pub fn draw(f: &mut Frame, state: &HomeState, area: Rect) {
             "A sysadmin's Swiss Army knife: SSH servers, SSH users, DNS, MySQL, PostgreSQL, ClickHouse, logs, kernel tuning — one TUI",
             Style::default().fg(fg2()),
         )),
-        Line::from(Span::styled(format!("or1k.net  \u{2022}  theme: {}", super::theme::current().label()), Style::default().fg(border()))),
+        Line::from(Span::styled(
+            format!("or1k.net  \u{2022}  v{}  \u{2022}  theme: {}", crate::updater::CURRENT_VERSION, super::theme::current().label()),
+            Style::default().fg(border()),
+        )),
     ];
+    if let Some(version) = &state.update {
+        banner.push(Line::from(Span::styled(
+            format!("Update available: v{} \u{2192} v{version}  \u{2014}  press u to install", crate::updater::CURRENT_VERSION),
+            Style::default().fg(yellow()).add_modifier(Modifier::BOLD),
+        )));
+    }
     f.render_widget(
         Paragraph::new(banner).alignment(Alignment::Center),
         chunks[0],

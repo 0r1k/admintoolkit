@@ -1,0 +1,85 @@
+name: release
+
+# Push a tag `vX.Y` or `vX.Y.Z` (equal to the version in Cargo.toml; `v1.0` matches `1.0.0`) to publish a GitHub release.
+# `atk update` installs the latest release; `releases/latest/download/atk-linux-<arch>` is the stable install link.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: The tag matches the Cargo.toml version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+          tag="${GITHUB_REF_NAME#v}"
+          while [ "$(echo "$tag" | tr -cd . | wc -c)" -lt 2 ]; do tag="$tag.0"; done
+          if [ "$tag" != "$version" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match version $version in Cargo.toml"
+            exit 1
+          fi
+
+  build:
+    needs: version
+    strategy:
+      matrix:
+        include:
+          # 22.04: the oldest glibc GitHub still offers, so the binary runs on older servers too
+          - runner: ubuntu-22.04
+            asset: atk-linux-x86_64
+          - runner: ubuntu-22.04-arm
+            asset: atk-linux-aarch64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test --locked
+
+      # OpenSSL is compiled in: the binary does not depend on the libssl version of the machine it runs on
+      - name: Build
+        run: cargo build --release --locked --features vendored-openssl
+
+      - name: Smoke test
+        run: |
+          out=$(./target/release/atk --version)
+          echo "$out"
+          [ "$out" = "atk $(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)" ]
+
+      - name: Stable asset name + checksum
+        run: |
+          mkdir dist
+          cp target/release/atk "dist/${{ matrix.asset }}"
+          cd dist && sha256sum "${{ matrix.asset }}" > "${{ matrix.asset }}.sha256"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: dist/*
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "atk ${GITHUB_REF_NAME#v}" --generate-notes

@@ -17,11 +17,13 @@ mod ssh_tunnel;
 mod sshuser;
 mod sslcert;
 mod tui;
+mod updater;
 
 #[derive(Parser)]
 #[command(
     name = "atk",
     author = "or1k.net",
+    version,
     about = "Admin Toolkit — SSH user provisioning, ClickHouse user management, GoDaddy DNS, all in one TUI"
 )]
 struct Cli {
@@ -36,6 +38,15 @@ enum Commands {
         #[command(subcommand)]
         action: SshUserCmd,
     },
+    #[command(about = "Update atk to the latest GitHub release (asks before installing)")]
+    Update {
+        #[arg(long, help = "Reinstall even if the latest version is installed")]
+        force: bool,
+        #[arg(short, long, help = "Do not ask for confirmation")]
+        yes: bool,
+    },
+    #[command(about = "Check for a new atk release on GitHub")]
+    CheckUpdates,
 }
 
 #[derive(Subcommand)]
@@ -124,8 +135,16 @@ fn main() {
 
 fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     match cli.command {
-        None => tui::run()?,
+        None => {
+            // `U` on the home screen: the TUI has closed, the terminal is
+            // free for the update's output and its y/n prompt.
+            if tui::run()? {
+                updater::run_update(false, false)?;
+            }
+        }
         Some(Commands::SshUser { action }) => run_sshuser(action)?,
+        Some(Commands::Update { force, yes }) => updater::run_update(force, yes)?,
+        Some(Commands::CheckUpdates) => updater::run_check()?,
     }
     Ok(())
 }

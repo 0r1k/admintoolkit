@@ -1,14 +1,14 @@
 //! SSH User Manager screen — create/remove Linux users + authorized_keys on
 //! remote hosts, manage reusable key "profiles", and default SSH settings.
 
-use std::{sync::mpsc, thread};
+use std::{collections::BTreeSet, sync::mpsc, thread};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent};
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::Style,
     text::{Line, Span, Text},
-    widgets::{Clear, List, ListItem, ListState, Paragraph, Row, Table, Wrap},
+    widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Row, Table, TableState, Wrap},
     Frame,
 };
 
@@ -94,18 +94,32 @@ impl UserTab {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ProfilesField {
+    Table,
     Name,
     Key,
     BtnAdd,
-    DelName,
     BtnDel,
 }
 
 struct ProfilesTab {
     name: Input,
     key: Input,
-    del_name: Input,
     field: ProfilesField,
+    /// Row under the `▶` cursor in the profiles table.
+    cursor: usize,
+    /// Indices into `cfg.profiles` ticked for bulk delete. Indices rather
+    /// than names: nothing stops two profiles sharing a name, and ticking
+    /// one of them shouldn't delete both.
+    checked: BTreeSet<usize>,
+    confirm_delete: Option<ConfirmDelete>,
+}
+
+/// "Delete N profiles?" — Delete/Cancel, same shape as the Server
+/// Manager's delete confirm.
+struct ConfirmDelete {
+    indices: Vec<usize>,
+    names: Vec<String>,
+    on_delete: bool,
 }
 
 impl ProfilesTab {
@@ -113,29 +127,54 @@ impl ProfilesTab {
         Self {
             name: Input::default(),
             key: Input::default(),
-            del_name: Input::default(),
-            field: ProfilesField::Name,
+            field: ProfilesField::Table,
+            cursor: 0,
+            checked: BTreeSet::new(),
+            confirm_delete: None,
         }
     }
 
     fn next_field(&mut self) {
         self.field = match self.field {
+            ProfilesField::Table => ProfilesField::Name,
             ProfilesField::Name => ProfilesField::Key,
             ProfilesField::Key => ProfilesField::BtnAdd,
-            ProfilesField::BtnAdd => ProfilesField::DelName,
-            ProfilesField::DelName => ProfilesField::BtnDel,
-            ProfilesField::BtnDel => ProfilesField::Name,
+            ProfilesField::BtnAdd => ProfilesField::BtnDel,
+            ProfilesField::BtnDel => ProfilesField::Table,
         };
     }
 
     fn prev_field(&mut self) {
         self.field = match self.field {
-            ProfilesField::Name => ProfilesField::BtnDel,
+            ProfilesField::Table => ProfilesField::BtnDel,
+            ProfilesField::Name => ProfilesField::Table,
             ProfilesField::Key => ProfilesField::Name,
             ProfilesField::BtnAdd => ProfilesField::Key,
-            ProfilesField::DelName => ProfilesField::BtnAdd,
-            ProfilesField::BtnDel => ProfilesField::DelName,
+            ProfilesField::BtnDel => ProfilesField::BtnAdd,
         };
+    }
+
+    fn toggle(&mut self, idx: usize) {
+        if !self.checked.remove(&idx) {
+            self.checked.insert(idx);
+        }
+    }
+
+    /// `a` — tick everything, or untick everything if it's all ticked already.
+    fn toggle_all(&mut self, count: usize) {
+        if self.checked.len() == count {
+            self.checked.clear();
+        } else {
+            self.checked = (0..count).collect();
+        }
+    }
+
+    fn del_label(&self) -> String {
+        if self.checked.is_empty() {
+            "Delete".into()
+        } else {
+            format!("Delete selected ({})", self.checked.len())
+        }
     }
 }
 
@@ -233,6 +272,11 @@ impl SshUserScreen {
 
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             return true;
+        }
+
+        if self.profiles_tab.confirm_delete.is_some() {
+            self.handle_confirm_delete_key(key);
+            return false;
         }
 
         let picker_closed = self.user_tab.host_picker.is_none();
@@ -354,9 +398,43 @@ impl SshUserScreen {
     }
 
     fn handle_profiles_mouse(&mut self, me: MouseEvent, area: Rect) {
+        if let Some(cd) = &self.profiles_tab.confirm_delete {
+            let Some((x, y)) = mouse::left_click(&me) else { return };
+            let (_, _, btn_row) = confirm_delete_layout(&cd.names, area);
+            match mouse::button_row_hit(x, y, btn_row, &["Delete", "Cancel"]) {
+                Some(0) => self.confirm_bulk_delete(),
+                Some(_) => self.profiles_tab.confirm_delete = None,
+                None => {}
+            }
+            return;
+        }
+
         let chunks = Layout::default().direction(Direction::Vertical).constraints([Constraint::Min(0), Constraint::Length(11)]).split(area);
+        let count = self.cfg.profiles.len();
+
+        if let Some(d) = mouse::scroll_delta(&me) {
+            if mouse::in_rect(chunks[0], me.column, me.row) && count > 0 {
+                let pt = &mut self.profiles_tab;
+                pt.cursor = (pt.cursor as i32 + d).clamp(0, count as i32 - 1) as usize;
+            }
+            return;
+        }
 
         let Some((x, y)) = mouse::left_click(&me) else { return };
+
+        // A click on a row ticks it (and moves the cursor there), so a
+        // mouse user can pick several profiles without touching the keyboard.
+        if let Some(idx) = mouse::table_row_hit(x, y, chunks[0], 1, count, self.profiles_tab.cursor) {
+            let pt = &mut self.profiles_tab;
+            pt.field = ProfilesField::Table;
+            pt.cursor = idx;
+            pt.toggle(idx);
+            return;
+        }
+        if mouse::in_rect(chunks[0], x, y) {
+            self.profiles_tab.field = ProfilesField::Table;
+            return;
+        }
 
         let form_inner = Rect { x: chunks[1].x, y: chunks[1].y + 1, width: chunks[1].width, height: chunks[1].height.saturating_sub(1) };
         let form_rows = Layout::default()
@@ -369,25 +447,18 @@ impl SshUserScreen {
                 Constraint::Length(1),
                 Constraint::Length(1), // 4 Add button
                 Constraint::Length(1),
-                Constraint::Length(1), // 6 Delete name + Delete button
+                Constraint::Length(1), // 6 Delete button + hint
             ])
             .split(form_inner);
 
-        let label_w: u16 = 14;
-        let del_fw = form_rows[6].width.saturating_sub(label_w + 2 + 10);
-        let del_btn_x = form_rows[6].x + label_w + del_fw + 2;
-        let clicked_del_btn = y == form_rows[6].y && x >= del_btn_x;
-
         if mouse::button_row_hit(x, y, form_rows[4], &["Add"]).is_some() {
             self.trigger_add_profile();
-        } else if clicked_del_btn {
+        } else if mouse::button_row_hit(x, y, form_rows[6], &[&self.profiles_tab.del_label()]).is_some() {
             self.trigger_delete_profile();
         } else if mouse::in_rect(form_rows[0], x, y) {
             self.profiles_tab.field = ProfilesField::Name;
         } else if mouse::in_rect(form_rows[2], x, y) {
             self.profiles_tab.field = ProfilesField::Key;
-        } else if mouse::in_rect(form_rows[6], x, y) {
-            self.profiles_tab.field = ProfilesField::DelName;
         }
     }
 
@@ -644,7 +715,34 @@ impl SshUserScreen {
     }
 
     fn handle_profiles_key(&mut self, key: KeyEvent) {
+        let count = self.cfg.profiles.len();
         let pt = &mut self.profiles_tab;
+
+        if pt.field == ProfilesField::Table {
+            match key.code {
+                KeyCode::Up if pt.cursor > 0 => pt.cursor -= 1,
+                KeyCode::Down if pt.cursor + 1 < count => pt.cursor += 1,
+                KeyCode::Home => pt.cursor = 0,
+                KeyCode::End => pt.cursor = count.saturating_sub(1),
+                KeyCode::PageUp => pt.cursor = pt.cursor.saturating_sub(10),
+                KeyCode::PageDown => pt.cursor = (pt.cursor + 10).min(count.saturating_sub(1)),
+                // Space ticks and steps down, so a run of profiles is just
+                // Space Space Space.
+                KeyCode::Char(' ') if count > 0 => {
+                    pt.toggle(pt.cursor);
+                    if pt.cursor + 1 < count {
+                        pt.cursor += 1;
+                    }
+                }
+                KeyCode::Char('a') => pt.toggle_all(count),
+                KeyCode::Char('d') | KeyCode::Delete => self.trigger_delete_profile(),
+                KeyCode::Tab => pt.next_field(),
+                KeyCode::BackTab => pt.prev_field(),
+                _ => {}
+            }
+            return;
+        }
+
         match key.code {
             KeyCode::Tab => pt.next_field(),
             KeyCode::BackTab => pt.prev_field(),
@@ -658,45 +756,51 @@ impl SshUserScreen {
             KeyCode::Char(c) => match pt.field {
                 ProfilesField::Name => pt.name.insert(c),
                 ProfilesField::Key => pt.key.insert(c),
-                ProfilesField::DelName => pt.del_name.insert(c),
                 _ => {}
             },
             KeyCode::Backspace => match pt.field {
                 ProfilesField::Name => pt.name.backspace(),
                 ProfilesField::Key => pt.key.backspace(),
-                ProfilesField::DelName => pt.del_name.backspace(),
                 _ => {}
             },
             KeyCode::Delete => match pt.field {
                 ProfilesField::Name => pt.name.delete(),
                 ProfilesField::Key => pt.key.delete(),
-                ProfilesField::DelName => pt.del_name.delete(),
                 _ => {}
             },
             KeyCode::Left => match pt.field {
                 ProfilesField::Name => pt.name.left(),
                 ProfilesField::Key => pt.key.left(),
-                ProfilesField::DelName => pt.del_name.left(),
                 _ => {}
             },
             KeyCode::Right => match pt.field {
                 ProfilesField::Name => pt.name.right(),
                 ProfilesField::Key => pt.key.right(),
-                ProfilesField::DelName => pt.del_name.right(),
                 _ => {}
             },
             KeyCode::Home => match pt.field {
                 ProfilesField::Name => pt.name.home(),
                 ProfilesField::Key => pt.key.home(),
-                ProfilesField::DelName => pt.del_name.home(),
                 _ => {}
             },
             KeyCode::End => match pt.field {
                 ProfilesField::Name => pt.name.end_of_line(),
                 ProfilesField::Key => pt.key.end_of_line(),
-                ProfilesField::DelName => pt.del_name.end_of_line(),
                 _ => {}
             },
+            _ => {}
+        }
+    }
+
+    fn handle_confirm_delete_key(&mut self, key: KeyEvent) {
+        let Some(cd) = &mut self.profiles_tab.confirm_delete else { return };
+        match key.code {
+            KeyCode::Esc => self.profiles_tab.confirm_delete = None,
+            KeyCode::Tab | KeyCode::BackTab | KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down => {
+                cd.on_delete = !cd.on_delete;
+            }
+            KeyCode::Enter if cd.on_delete => self.confirm_bulk_delete(),
+            KeyCode::Enter => self.profiles_tab.confirm_delete = None,
             _ => {}
         }
     }
@@ -718,12 +822,47 @@ impl SshUserScreen {
         }
     }
 
+    /// Opens the confirm for every ticked profile, or — with nothing
+    /// ticked — just the one under the cursor, so single deletes stay a
+    /// one-key affair.
     fn trigger_delete_profile(&mut self) {
-        let target = self.profiles_tab.del_name.value().trim().to_string();
-        self.cfg.profiles.retain(|p| p.name != target);
+        let pt = &self.profiles_tab;
+        let indices: Vec<usize> = if pt.checked.is_empty() {
+            if pt.cursor < self.cfg.profiles.len() {
+                vec![pt.cursor]
+            } else {
+                Vec::new()
+            }
+        } else {
+            pt.checked.iter().copied().filter(|&i| i < self.cfg.profiles.len()).collect()
+        };
+        if indices.is_empty() {
+            return;
+        }
+        let names = indices.iter().map(|&i| self.cfg.profiles[i].name.clone()).collect();
+        self.profiles_tab.confirm_delete = Some(ConfirmDelete { indices, names, on_delete: false });
+    }
+
+    fn confirm_bulk_delete(&mut self) {
+        let Some(cd) = self.profiles_tab.confirm_delete.take() else { return };
+        let backup = self.cfg.profiles.clone();
+        let mut i = 0;
+        self.cfg.profiles.retain(|_| {
+            let keep = !cd.indices.contains(&i);
+            i += 1;
+            keep
+        });
         match config::save(&self.cfg) {
-            Ok(_) => self.profiles_tab.del_name = Input::default(),
-            Err(e) => self.modal = Some(("Error".into(), e.to_string())),
+            Ok(_) => {
+                let pt = &mut self.profiles_tab;
+                pt.checked.clear();
+                pt.cursor = pt.cursor.min(self.cfg.profiles.len().saturating_sub(1));
+            }
+            Err(e) => {
+                // Keep the in-memory list matching what's on disk.
+                self.cfg.profiles = backup;
+                self.modal = Some(("Error".into(), e.to_string()));
+            }
         }
     }
 
@@ -962,15 +1101,11 @@ impl SshUserScreen {
             .constraints([Constraint::Min(0), Constraint::Length(11)])
             .split(area);
 
+        let bold = Style::default().fg(title_color()).add_modifier(ratatui::style::Modifier::BOLD);
         let header = Row::new(vec![
-            ratatui::widgets::Cell::from(Span::styled(
-                "Username",
-                Style::default().fg(title_color()).add_modifier(ratatui::style::Modifier::BOLD),
-            )),
-            ratatui::widgets::Cell::from(Span::styled(
-                "SSH Key (truncated)",
-                Style::default().fg(title_color()).add_modifier(ratatui::style::Modifier::BOLD),
-            )),
+            ratatui::widgets::Cell::from(Span::styled("", bold)),
+            ratatui::widgets::Cell::from(Span::styled("Username", bold)),
+            ratatui::widgets::Cell::from(Span::styled("SSH Key (truncated)", bold)),
         ])
         .style(Style::default().bg(bg2()));
 
@@ -978,24 +1113,44 @@ impl SshUserScreen {
             .cfg
             .profiles
             .iter()
-            .map(|p| {
+            .enumerate()
+            .map(|(i, p)| {
                 let trunc = if p.key.len() > 60 {
                     format!("{}...", &p.key[..60])
                 } else {
                     p.key.clone()
                 };
-                Row::new(vec![
+                let checked = pt.checked.contains(&i);
+                let row = Row::new(vec![
+                    ratatui::widgets::Cell::from(if checked { "[x]" } else { "[ ]" }),
                     ratatui::widgets::Cell::from(p.name.clone()),
                     ratatui::widgets::Cell::from(trunc),
-                ])
+                ]);
+                if checked {
+                    row.style(Style::default().fg(red()))
+                } else {
+                    row
+                }
             })
             .collect();
 
-        let table = Table::new(rows, [Constraint::Length(20), Constraint::Min(0)])
+        let title = if pt.checked.is_empty() {
+            " Profiles ".to_string()
+        } else {
+            format!(" Profiles — {} selected ", pt.checked.len())
+        };
+        let table_focused = pt.field == ProfilesField::Table;
+        let table = Table::new(rows, [Constraint::Length(3), Constraint::Length(20), Constraint::Min(0)])
             .header(header)
-            .block(theme_block(" Profiles "))
+            .block(theme_block(&title))
+            .row_highlight_style(if table_focused { focused() } else { normal() })
+            .highlight_symbol(" \u{25B6} ")
             .style(Style::default().fg(fg()).bg(bg()));
-        f.render_widget(table, chunks[0]);
+        let mut tstate = TableState::default();
+        if !self.cfg.profiles.is_empty() {
+            tstate.select(Some(pt.cursor.min(self.cfg.profiles.len() - 1)));
+        }
+        f.render_stateful_widget(table, chunks[0], &mut tstate);
 
         let form_block = ratatui::widgets::Block::default()
             .borders(ratatui::widgets::Borders::TOP)
@@ -1021,7 +1176,6 @@ impl SshUserScreen {
 
         let label_w: u16 = 14;
         let fw = form_rows[0].width.saturating_sub(label_w) as usize;
-        let del_fw = form_rows[6].width.saturating_sub(label_w + 2 + 10) as usize;
 
         f.render_widget(
             Paragraph::new(Line::from(vec![
@@ -1043,13 +1197,18 @@ impl SshUserScreen {
         );
         f.render_widget(
             Paragraph::new(Line::from(vec![
-                Span::styled("Delete name:  ", lbl()),
-                input_span(&pt.del_name, pt.field == ProfilesField::DelName, false, del_fw),
-                Span::raw("  "),
-                btn_span("Delete", pt.field == ProfilesField::BtnDel),
+                btn_span(&pt.del_label(), pt.field == ProfilesField::BtnDel),
+                Span::styled(
+                    "  Space/click tick · a all/none · d/Del delete (ticked, or row under ▶)",
+                    Style::default().fg(fg2()),
+                ),
             ])),
             form_rows[6],
         );
+
+        if let Some(cd) = &pt.confirm_delete {
+            draw_confirm_delete(f, cd, area);
+        }
     }
 
     fn draw_settings(&self, f: &mut Frame, area: Rect) {
@@ -1128,4 +1287,57 @@ fn filtered_profiles<'a>(profiles: &'a [config::Profile], query: &str) -> Vec<&'
         .map(|p| p.name.as_str())
         .filter(|name| q.is_empty() || name.to_lowercase().contains(&q))
         .collect()
+}
+
+/// Modal rect, text area and button row for the bulk-delete confirm —
+/// shared by draw and mouse hit-testing so they can't drift apart.
+fn confirm_delete_layout(names: &[String], area: Rect) -> (Rect, Rect, Rect) {
+    let width = 70u16.min(area.width.saturating_sub(4));
+    let text_w = width.saturating_sub(4).max(1) as usize;
+    let text_len = confirm_delete_text(names).chars().count();
+    let text_h = (text_len / text_w + 1).min(12) as u16;
+    let height = (text_h + 6).min(area.height.saturating_sub(2));
+    let modal_area = centered_rect(width, height, area);
+    let inner = Rect {
+        x: modal_area.x + 1,
+        y: modal_area.y + 1,
+        width: modal_area.width.saturating_sub(2),
+        height: modal_area.height.saturating_sub(2),
+    };
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .margin(1)
+        .constraints([Constraint::Min(1), Constraint::Length(1), Constraint::Length(1)])
+        .split(inner);
+    (modal_area, rows[0], rows[2])
+}
+
+fn confirm_delete_text(names: &[String]) -> String {
+    match names {
+        [one] => format!("Delete profile '{one}'?"),
+        _ => format!("Delete {} profiles: {}?", names.len(), names.join(", ")),
+    }
+}
+
+fn draw_confirm_delete(f: &mut Frame, cd: &ConfirmDelete, area: Rect) {
+    let (modal_area, text_area, btn_row) = confirm_delete_layout(&cd.names, area);
+    f.render_widget(Clear, modal_area);
+    let block = Block::default()
+        .title(Span::styled(" Delete Profiles ", Style::default().fg(title_color())))
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(red()))
+        .style(Style::default().bg(bg2()));
+    f.render_widget(block, modal_area);
+    f.render_widget(
+        Paragraph::new(Span::styled(confirm_delete_text(&cd.names), Style::default().fg(fg()))).wrap(Wrap { trim: true }),
+        text_area,
+    );
+    f.render_widget(
+        Paragraph::new(Line::from(vec![
+            btn_span("Delete", cd.on_delete),
+            Span::raw("  "),
+            btn_span("Cancel", !cd.on_delete),
+        ])),
+        btn_row,
+    );
 }

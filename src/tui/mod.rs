@@ -19,7 +19,7 @@ mod sshuser_screen;
 mod sslcert_screen;
 mod theme;
 
-use std::{io, time::{Duration, Instant}};
+use std::{io, sync::mpsc, time::{Duration, Instant}};
 
 use crossterm::{
     event::{self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyEvent, KeyModifiers, MouseEvent},
@@ -123,6 +123,11 @@ struct App {
     /// to and (de)activates capture on change; it can't be done here since
     /// that needs the terminal handle, which `App` doesn't own.
     mouse_enabled: bool,
+    /// The background "is there a newer release" check started on launch
+    /// (see `updater::spawn_check`); its answer lands in `home.update`.
+    update_rx: mpsc::Receiver<String>,
+    /// `u` on the home screen: quit, then `main` runs `atk update`.
+    update_requested: bool,
 }
 
 /// `Down` events at the same cell within this long of each other are
@@ -151,6 +156,8 @@ impl App {
             should_quit: false,
             last_click: None,
             mouse_enabled: false,
+            update_rx: crate::updater::spawn_check(),
+            update_requested: false,
         }
     }
 
@@ -217,6 +224,9 @@ impl App {
     }
 
     fn tick(&mut self) {
+        if let Ok(version) = self.update_rx.try_recv() {
+            self.home.update = Some(version);
+        }
         if let Some(s) = &mut self.easyssh {
             s.tick();
         }
@@ -401,6 +411,11 @@ impl App {
                     self.should_quit = true;
                     return;
                 }
+                if key.code == crossterm::event::KeyCode::Char('u') && self.home.update.is_some() {
+                    self.update_requested = true;
+                    self.should_quit = true;
+                    return;
+                }
                 if let Some(target) = self.home.handle_key(key) {
                     self.enter(target);
                 }
@@ -538,7 +553,10 @@ impl App {
     }
 }
 
-pub fn run() -> io::Result<()> {
+/// Runs the TUI until the user quits. `Ok(true)` means they quit with `u`
+/// to install a new release — the caller runs the update once the
+/// terminal is back to normal.
+pub fn run() -> io::Result<bool> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     // Mouse capture starts off (see `App::mouse_enabled`) — `run_app`'s
@@ -554,7 +572,7 @@ pub fn run() -> io::Result<()> {
     disable_raw_mode()?;
     execute!(terminal.backend_mut(), DisableBracketedPaste, LeaveAlternateScreen, DisableMouseCaptureMinimal)?;
     terminal.show_cursor()?;
-    res
+    res.map(|_| app.update_requested)
 }
 
 fn run_app<B: ratatui::backend::Backend + io::Write>(terminal: &mut Terminal<B>, app: &mut App) -> io::Result<()> {
