@@ -241,6 +241,13 @@ impl ConnectionsTab {
         self.field = fields[(idx + fields.len() - 1) % fields.len()];
     }
 
+    /// Drops whatever connection the form was editing and starts a blank
+    /// one, with focus on the first field so typing goes straight in.
+    fn start_new(&mut self) {
+        self.clear_form();
+        self.field = ConnField::Label;
+    }
+
     fn clear_form(&mut self) {
         self.selected = None;
         self.label = Input::default();
@@ -716,7 +723,7 @@ impl ClickHouseScreen {
         if let Some(i) = mouse::button_row_hit(x, y, rows2[btn_row], &["Save", "New", "Delete", "Test Connection"]) {
             match i {
                 0 => self.trigger_save_connection(),
-                1 => self.connections_tab.clear_form(),
+                1 => self.connections_tab.start_new(),
                 2 => self.trigger_delete_connection(),
                 _ => self.trigger_test_connection(),
             }
@@ -922,6 +929,14 @@ impl ClickHouseScreen {
             return;
         }
 
+        // Ctrl+N anywhere (or plain `n` on the table) = add a new connection
+        // instead of editing the one loaded in the form.
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if key.code == KeyCode::Char('n') && (ctrl || ct.field == ConnField::Table) {
+            ct.start_new();
+            return;
+        }
+
         if ct.field == ConnField::Table && n > 0 {
             match key.code {
                 KeyCode::Up => {
@@ -985,7 +1000,7 @@ impl ClickHouseScreen {
                     ct.key_picker = Some(FilePicker::new(ct.ssh_key_path.value()));
                 }
                 ConnField::BtnSave => self.trigger_save_connection(),
-                ConnField::BtnNew => self.connections_tab.clear_form(),
+                ConnField::BtnNew => self.connections_tab.start_new(),
                 ConnField::BtnDelete => self.trigger_delete_connection(),
                 ConnField::BtnTest => self.trigger_test_connection(),
                 _ => self.connections_tab.next_field(),
@@ -1114,9 +1129,11 @@ impl ClickHouseScreen {
     }
 
     fn trigger_delete_connection(&mut self) {
-        let Some(idx) = self.connections_tab.selected.or_else(|| (!self.cfg.connections.is_empty()).then_some(self.connections_tab.table_idx))
-        else {
-            self.error("No connection selected");
+        // Only ever delete the connection loaded in the form — never fall back
+        // to the table cursor, or "New" followed by "Delete" would silently
+        // remove whatever row the cursor happened to sit on.
+        let Some(idx) = self.connections_tab.selected else {
+            self.error("No connection loaded — pick one in the table with Enter first");
             return;
         };
         let Some(c) = self.cfg.connections.get(idx).cloned() else { return };
@@ -1673,12 +1690,19 @@ impl ClickHouseScreen {
             .style(Style::default().fg(fg()).bg(bg()));
 
         let mut tstate = TableState::default();
-        if !self.cfg.connections.is_empty() {
-            tstate.select(Some(ct.table_idx.min(self.cfg.connections.len() - 1)));
+        // With the table focused the highlight is the cursor; otherwise it marks
+        // the connection loaded in the form (nothing while adding a new one).
+        let highlighted = if ct.field == ConnField::Table { Some(ct.table_idx) } else { ct.selected };
+        if let Some(i) = highlighted.filter(|_| !self.cfg.connections.is_empty()) {
+            tstate.select(Some(i.min(self.cfg.connections.len() - 1)));
         }
         f.render_stateful_widget(table, chunks[0], &mut tstate);
 
-        let form_block = theme_block(" Add / Edit Connection ");
+        let form_title = match ct.selected.and_then(|i| self.cfg.connections.get(i)) {
+            Some(c) => format!(" Edit Connection: {} ", c.label),
+            None => " New Connection ".to_string(),
+        };
+        let form_block = theme_block(&form_title);
         let form_inner = form_block.inner(chunks[1]);
         f.render_widget(form_block, chunks[1]);
 
@@ -1853,7 +1877,7 @@ impl ClickHouseScreen {
         pos += 2;
         f.render_widget(
             Paragraph::new(Line::from(Span::styled(
-                "\u{2191}\u{2193} select row  Enter on Host/SSH Host picks a known host  Tab navigate  Esc back",
+                "\u{2191}\u{2193} + Enter edit  Ctrl+N new  Enter on Host/SSH Host picks a known host  Tab navigate  Esc back",
                 lbl(),
             ))),
             rows2[pos],
