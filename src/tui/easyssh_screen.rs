@@ -1,8 +1,9 @@
 //! SSH Server Manager (easyssh) — browse/add/edit/delete hosts straight
 //! from `~/.ssh/config` (the same file the real `ssh` binary reads), tag
-//! and group them, connect with one keypress, pin favorites, ping, and
-//! manage background port forwarding. See `crate::easyssh_mgr` for the
-//! config-file parser and CRUD layer.
+//! and group them, connect (inside atk or handing the terminal over to
+//! `ssh`), pin favorites, ping, and manage background port forwarding. See
+//! `crate::easyssh_mgr` for the config-file parser and CRUD layer, and
+//! `native_ssh` for the Sessions tab.
 
 use std::{sync::mpsc, thread, time::Duration};
 
@@ -23,6 +24,7 @@ use crate::easyssh_mgr::{
 
 use super::file_picker::FilePicker;
 use super::mouse;
+use super::native_ssh::{NativeSsh, Notice};
 use super::widgets::*;
 use super::PendingAction;
 
@@ -30,6 +32,7 @@ use super::PendingAction;
 enum Tab {
     Servers,
     Tags,
+    Sessions,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -337,7 +340,31 @@ impl ConfirmDeleteModal {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConnectField {
+    Native,
+    Direct,
+}
+
+/// "How do you want to connect?", shown when a server is picked.
+struct ConnectModal {
+    alias: String,
+    field: ConnectField,
+}
+
+const NATIVE_LABEL: &str = "Native ATK SSH Connect";
+const DIRECT_LABEL: &str = "Direct SSH Connect";
+
+/// Where the connect modal's rows go; shared by drawing and hit-testing.
+/// Rows 2 and 5 are the two buttons.
+fn connect_modal_layout(area: Rect) -> (Rect, std::rc::Rc<[Rect]>) {
+    let modal_area = centered_rect(62, 13, area);
+    let rows = Layout::default().direction(Direction::Vertical).margin(1).constraints([Constraint::Length(1); 9]).split(mouse::block_inner(modal_area));
+    (modal_area, rows)
+}
+
 enum Modal {
+    Connect(ConnectModal),
     Add(ServerForm),
     Edit(ServerForm),
     EditTags(EditTagsModal),
@@ -363,6 +390,7 @@ pub struct EasySshScreen {
     /// Lines scrolled up from the newest entry in the History panel — see `widgets::draw_history`.
     history_scroll: u16,
     pending_action: Option<PendingAction>,
+    native: NativeSsh,
     tx: mpsc::Sender<Msg>,
     rx: mpsc::Receiver<Msg>,
 }
@@ -384,6 +412,7 @@ impl EasySshScreen {
             history: Vec::new(),
             history_scroll: 0,
             pending_action: None,
+            native: NativeSsh::new(),
             tx,
             rx,
         };
@@ -405,6 +434,59 @@ impl EasySshScreen {
                 Msg::PingResult(alias, Err(e)) => self.history.push((false, format!("Ping {alias}: DOWN ({e})"))),
             }
         }
+        for notice in self.native.tick() {
+            match notice {
+                Notice::Connected(alias) => {
+                    self.history.push((true, format!("ssh {alias}: connected")));
+                    let _ = config::record_ssh(&alias);
+                    self.refresh();
+                }
+                Notice::History(ok, line) => self.history.push((ok, line)),
+            }
+        }
+    }
+
+    /// True while the embedded terminal owns the keyboard.
+    pub fn captures_keys(&self) -> bool {
+        self.tab == Tab::Sessions && self.modal.is_none() && self.native.captures_keys()
+    }
+
+    /// True while a native session is on screen and may redraw at any time.
+    pub fn shows_session(&self) -> bool {
+        self.tab == Tab::Sessions && !self.native.is_empty()
+    }
+
+    pub fn open_sessions(&self) -> usize {
+        self.native.open_sessions()
+    }
+
+    pub fn take_dirty(&self) -> bool {
+        self.native.take_dirty()
+    }
+
+    /// Takes a paste if the Sessions tab is up; false leaves it to the
+    /// normal per-character handling.
+    pub fn paste(&mut self, text: &str) -> bool {
+        let handled = self.shows_session();
+        if handled {
+            self.native.paste(text);
+        }
+        handled
+    }
+
+    fn tab_labels(&self) -> [String; 3] {
+        let sessions = match self.native.len() {
+            0 => "F3 Sessions".to_string(),
+            n => format!("F3 Sessions ({n})"),
+        };
+        ["F1 Servers".to_string(), "F2 Tags".to_string(), sessions]
+    }
+
+    fn switch_tab(&mut self, tab: Tab) {
+        if tab == Tab::Sessions && self.tab != Tab::Sessions {
+            self.native.focus_terminal();
+        }
+        self.tab = tab;
     }
 
     pub fn take_pending_action(&mut self) -> Option<PendingAction> {
@@ -468,6 +550,14 @@ impl EasySshScreen {
     // ── Key handling ─────────────────────────────────────────────────
 
     pub fn handle_key(&mut self, key: KeyEvent) -> bool {
+        if self.captures_keys() {
+            self.native.handle_key(key);
+            if self.native.is_empty() {
+                self.tab = Tab::Servers;
+            }
+            return false;
+        }
+
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             return true;
         }
@@ -478,7 +568,9 @@ impl EasySshScreen {
             return false;
         }
 
-        if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Up | KeyCode::Down) {
+        // With a session on screen there's no History panel, and these move
+        // focus between the terminal and the files instead.
+        if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Up | KeyCode::Down) && !self.shows_session() {
             self.history_scroll =
                 if key.code == KeyCode::Up { self.history_scroll.saturating_add(3) } else { self.history_scroll.saturating_sub(3) };
             return false;
@@ -494,11 +586,15 @@ impl EasySshScreen {
 
         match key.code {
             KeyCode::F(1) => {
-                self.tab = Tab::Servers;
+                self.switch_tab(Tab::Servers);
                 return false;
             }
             KeyCode::F(2) => {
-                self.tab = Tab::Tags;
+                self.switch_tab(Tab::Tags);
+                return false;
+            }
+            KeyCode::F(3) => {
+                self.switch_tab(Tab::Sessions);
                 return false;
             }
             _ => {}
@@ -507,6 +603,14 @@ impl EasySshScreen {
         match self.tab {
             Tab::Servers => self.handle_servers_key(key),
             Tab::Tags => self.handle_tags_key(key),
+            Tab::Sessions if self.native.is_empty() => key.code == KeyCode::Esc,
+            Tab::Sessions => {
+                self.native.handle_key(key);
+                if self.native.is_empty() {
+                    self.tab = Tab::Servers;
+                }
+                false
+            }
         }
     }
 
@@ -519,8 +623,9 @@ impl EasySshScreen {
         }
 
         if let Some((x, y)) = mouse::left_click(&me) {
-            if let Some(i) = mouse::label_row_hit(x, y, chunks[0], &["F1 Servers", "F2 Tags"]) {
-                self.tab = if i == 0 { Tab::Servers } else { Tab::Tags };
+            let labels = self.tab_labels();
+            if let Some(i) = mouse::label_row_hit(x, y, chunks[0], &labels.each_ref().map(String::as_str)) {
+                self.switch_tab([Tab::Servers, Tab::Tags, Tab::Sessions][i]);
                 return;
             }
         }
@@ -528,6 +633,7 @@ impl EasySshScreen {
         match self.tab {
             Tab::Servers => self.handle_servers_mouse(me, chunks[1]),
             Tab::Tags => self.handle_tags_mouse(me, chunks[1]),
+            Tab::Sessions => self.native.handle_mouse(me, chunks[1]),
         }
     }
 
@@ -626,6 +732,16 @@ impl EasySshScreen {
         let Some((x, y)) = mouse::left_click(&me) else { return };
         let Some(modal) = self.modal.take() else { return };
         match modal {
+            Modal::Connect(m) => {
+                let (modal_area, rows) = connect_modal_layout(area);
+                if mouse::button_row_hit(x, y, rows[2], &[NATIVE_LABEL]).is_some() {
+                    self.connect(m.alias, ConnectField::Native);
+                } else if mouse::button_row_hit(x, y, rows[5], &[DIRECT_LABEL]).is_some() {
+                    self.connect(m.alias, ConnectField::Direct);
+                } else if mouse::in_rect(modal_area, x, y) {
+                    self.modal = Some(Modal::Connect(m));
+                }
+            }
             Modal::EditTags(mut m) => {
                 let width = 60u16.min(area.width.saturating_sub(4));
                 let height = 9u16.min(area.height.saturating_sub(2));
@@ -831,7 +947,19 @@ impl EasySshScreen {
     fn trigger_ssh_connect(&mut self) {
         let rows = self.current_rows();
         let Some(alias) = rows.get(self.selected_row).map(|s| s.alias.clone()) else { return };
-        self.pending_action = Some(PendingAction::RunInteractive { program: "ssh".to_string(), args: vec![alias.clone()], alias });
+        self.modal = Some(Modal::Connect(ConnectModal { alias, field: ConnectField::Native }));
+    }
+
+    fn connect(&mut self, alias: String, how: ConnectField) {
+        match how {
+            ConnectField::Native => match self.native.open(&alias) {
+                Ok(()) => self.tab = Tab::Sessions,
+                Err(e) => self.history.push((false, format!("ssh {alias}: {e}"))),
+            },
+            ConnectField::Direct => {
+                self.pending_action = Some(PendingAction::RunInteractive { program: "ssh".to_string(), args: vec![alias.clone()], alias });
+            }
+        }
     }
 
     fn trigger_edit(&mut self) {
@@ -916,6 +1044,21 @@ impl EasySshScreen {
 
     fn handle_modal_key(&mut self, modal: Modal, key: KeyEvent) -> (Modal, bool) {
         match modal {
+            Modal::Connect(mut m) => {
+                let close = match key.code {
+                    KeyCode::Esc => true,
+                    KeyCode::Tab | KeyCode::BackTab | KeyCode::Up | KeyCode::Down => {
+                        m.field = if m.field == ConnectField::Native { ConnectField::Direct } else { ConnectField::Native };
+                        false
+                    }
+                    KeyCode::Enter => {
+                        self.connect(m.alias.clone(), m.field);
+                        true
+                    }
+                    _ => false,
+                };
+                (Modal::Connect(m), close)
+            }
             Modal::Add(mut form) => {
                 let close = self.handle_server_form_key(&mut form, key);
                 (Modal::Add(form), close)
@@ -1154,18 +1297,27 @@ impl EasySshScreen {
     pub fn draw(&self, f: &mut Frame, area: Rect) {
         let chunks = Layout::default().direction(Direction::Vertical).constraints([Constraint::Length(1), Constraint::Min(0)]).split(area);
 
+        let [servers, tags, sessions] = self.tab_labels();
+        let hint = match (self.shows_session(), self.captures_keys()) {
+            (true, true) => "keys go to the server, Ctrl+\u{2193} for files",
+            (true, false) => "Ctrl+\u{2191} terminal  Ctrl+C quit",
+            _ => "Esc back  Ctrl+C quit",
+        };
         let tab_bar = Line::from(vec![
-            tab_span("F1 Servers", self.tab == Tab::Servers),
+            tab_span(&servers, self.tab == Tab::Servers),
             Span::styled("  ", Style::default().bg(bg())),
-            tab_span("F2 Tags", self.tab == Tab::Tags),
+            tab_span(&tags, self.tab == Tab::Tags),
             Span::styled("  ", Style::default().bg(bg())),
-            Span::styled("Esc back  Ctrl+C quit", Style::default().fg(fg2()).bg(bg())),
+            tab_span(&sessions, self.tab == Tab::Sessions),
+            Span::styled("  ", Style::default().bg(bg())),
+            Span::styled(hint, Style::default().fg(fg2()).bg(bg())),
         ]);
         f.render_widget(Paragraph::new(tab_bar).style(Style::default().bg(bg())), chunks[0]);
 
         match self.tab {
             Tab::Servers => self.draw_servers(f, chunks[1]),
             Tab::Tags => self.draw_tags(f, chunks[1]),
+            Tab::Sessions => self.native.draw(f, chunks[1]),
         }
 
         if let Some(modal) = &self.modal {
@@ -1198,7 +1350,7 @@ impl EasySshScreen {
 
         f.render_widget(
             Paragraph::new(Line::from(Span::styled(
-                "Enter connect  a add  e edit  d delete  p pin  t tags  c copy  g ping  f fwd start  x fwd stop  r refresh  s/S sort  / search  F2 tag groups",
+                "Enter connect  a add  e edit  d delete  p pin  t tags  c copy  g ping  f fwd start  x fwd stop  r refresh  s/S sort  / search  F2 tag groups  F3 sessions",
                 lbl(),
             )))
             .wrap(Wrap { trim: true }),
@@ -1306,10 +1458,33 @@ impl EasySshScreen {
 
     fn draw_modal_overlay(&self, f: &mut Frame, modal: &Modal, area: Rect) {
         match modal {
+            Modal::Connect(m) => self.draw_connect_modal(f, m, area),
             Modal::Add(form) => self.draw_server_form(f, form, area),
             Modal::Edit(form) => self.draw_server_form(f, form, area),
             Modal::EditTags(m) => self.draw_edit_tags_modal(f, m, area),
             Modal::ConfirmDelete(m) => self.draw_confirm_delete_modal(f, m, area),
+        }
+    }
+
+    fn draw_connect_modal(&self, f: &mut Frame, m: &ConnectModal, area: Rect) {
+        let (modal_area, rows) = connect_modal_layout(area);
+        f.render_widget(Clear, modal_area);
+        let block = Block::default()
+            .title(Span::styled(" Connect ", Style::default().fg(title_color())))
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(accent()))
+            .style(Style::default().bg(bg2()));
+        f.render_widget(block, modal_area);
+        let lines = [
+            (0, Span::styled(format!("How do you want to connect to {}?", m.alias), Style::default().fg(fg()))),
+            (2, btn_span(NATIVE_LABEL, m.field == ConnectField::Native)),
+            (3, Span::styled("  a terminal window inside atk, with scp/rsync transfers", lbl())),
+            (5, btn_span(DIRECT_LABEL, m.field == ConnectField::Direct)),
+            (6, Span::styled("  hands the whole terminal to ssh until you log out", lbl())),
+            (8, Span::styled("\u{2191}\u{2193} select  \u{2022}  Enter connect  \u{2022}  Esc cancel", lbl())),
+        ];
+        for (row, span) in lines {
+            f.render_widget(Paragraph::new(Line::from(span)), rows[row]);
         }
     }
 

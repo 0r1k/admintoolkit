@@ -274,12 +274,15 @@ pub fn draw_history(f: &mut Frame, history: &[(bool, String)], area: Rect, scrol
     let inner = block.inner(area);
     f.render_widget(block, area);
     let lines: Vec<Line> = history.iter().map(|(ok, line)| Line::from(Span::styled(line.as_str(), Style::default().fg(if *ok { green() } else { red() })))).collect();
-    let total = lines.len() as u16;
+    let text = Paragraph::new(Text::from(lines)).wrap(Wrap { trim: false });
+    // Rows as rendered, not entries: a long entry wraps onto several, and
+    // counting it as one would leave the newest ones below the edge.
+    let total = u16::try_from(text.line_count(inner.width)).unwrap_or(u16::MAX);
     let visible = inner.height;
     let max_offset = total.saturating_sub(visible);
     let offset = scroll_up_offset.min(max_offset);
     let scroll = max_offset - offset;
-    f.render_widget(Paragraph::new(Text::from(lines)).wrap(Wrap { trim: false }).scroll((scroll, 0)), inner);
+    f.render_widget(text.scroll((scroll, 0)), inner);
 }
 
 /// Copies the whole History panel (not just what's currently scrolled into

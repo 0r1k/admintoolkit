@@ -9,7 +9,7 @@ sysadmin tools:
 
 | Module | What it does |
 |---|---|
-| **SSH Server Manager** | Browse/add/edit/delete hosts straight from `~/.ssh/config` (comments and untouched blocks preserved byte-for-byte), tag servers and browse them by tag like folders, connect with one keypress, pin favorites, ping, copy the resolved `ssh` command, background port forwarding |
+| **SSH Server Manager** | Browse/add/edit/delete hosts straight from `~/.ssh/config` (comments and untouched blocks preserved byte-for-byte), tag servers and browse them by tag like folders, connect in a window inside atk (with scp/rsync file transfers) or hand the terminal to `ssh`, pin favorites, ping, copy the resolved `ssh` command, background port forwarding |
 | **SSH User Manager** | Create/remove Linux users + `authorized_keys` on remote hosts, manage reusable SSH key "profiles" |
 | **Cloudflare DNS Manager** | Manage DNS records across multiple Cloudflare accounts via a scoped API Token — real per-record IDs (Update is a genuine `PUT`, not delete-then-recreate), a Proxied toggle for A/AAAA/CNAME |
 | **GoDaddy DNS Manager** | Manage DNS records across multiple GoDaddy API accounts |
@@ -154,6 +154,24 @@ own form field; every other `ssh_config` directive (ciphers, `ProxyCommand`,
 semicolon-separated **Advanced** field (`Key: Value; Key2: Value2`) instead
 of a dedicated widget each — nothing is lost, it just isn't all
 individually labeled.
+
+#### Connecting: Native or Direct
+
+Picking a server asks how to connect:
+
+- **Native ATK SSH Connect** opens the session as a terminal window inside
+  atk, on the **Sessions** tab (`F3`). The rest of atk stays available: the
+  session keeps running while you use other tools, and several can be open
+  at once. Below the terminal is a two-pane file browser (local | server)
+  that copies files and directories either way with `scp` or `rsync`, in the
+  background. Transfers share the session's already-authenticated connection
+  (OpenSSH `ControlMaster`), so they never ask for a password or 2FA code
+  again. `rsync` has to be installed on both ends.
+- **Direct SSH Connect** suspends atk and hands the whole terminal to `ssh`,
+  returning to the server list when you log out.
+
+Both run the real `ssh` binary against your `~/.ssh/config`. Password,
+passphrase and host-key prompts appear in the terminal as usual.
 
 ![SSH Server Manager demo](docs/easyssh-demo.gif)
 
@@ -394,7 +412,7 @@ Every screen follows the same pattern:
 | `Enter` | Activate the focused button, or open a dropdown |
 | `F1`..`F4` | Switch tab within a tool |
 | `Esc` | Close a modal / dropdown, otherwise go back to the home menu |
-| `Ctrl+C` | Quit immediately from anywhere |
+| `Ctrl+C` | Quit from anywhere (asks first if native SSH sessions are open) |
 | `Ctrl+Y` | Copy the History panel to the clipboard |
 | `Ctrl+↑` / `Ctrl+↓` | Scroll the History panel |
 | `F9` / `Shift+F9` | Cycle the color theme forward / backward (see Themes below) |
@@ -406,6 +424,17 @@ Servers / `F2` Tags, then on a row): `Enter` connect, `a` add, `e` edit,
 `d` delete, `p` pin/unpin, `t` edit tags, `c` copy the `ssh` command,
 `g` ping, `f`/`x` start/stop port forwarding, `r` refresh, `s`/`S` change
 sort field/direction, `/` search.
+
+On its Sessions tab (`F3`) every key goes to the server while the terminal
+has focus, `Ctrl+C`, `Esc` and the `F` keys included. The exceptions are
+`Shift+PgUp`/`Shift+PgDn` (scroll back) and `Ctrl+↓`, which moves focus to
+the file panel (`Ctrl+↑` goes back; `Ctrl+]` does both). In the file panel: `Tab` switch side, `Enter` open a
+directory, `Backspace` go up, `g` go to a path, `c` (or `F5`) copy the
+selected entry to the other side, `m` switch between scp and rsync, `x`
+cancel the running transfer, `r` refresh, `[`/`]` switch session, `d`
+disconnect, `Esc` back to the terminal. The letters also work on Russian and
+Ukrainian keyboard layouts. `F1`/`F2` return to the server list
+from here without closing anything.
 
 ## Mouse support
 

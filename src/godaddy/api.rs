@@ -241,6 +241,11 @@ fn get_record_set(account: &AccountWithSecret, domain: &str, rtype: &str, name: 
         .header("Authorization", auth_header(account))
         .send()
         .map_err(|e| e.to_string())?;
+    // A type+name with no records yet comes back as 404 on some accounts
+    // instead of `[]`; both mean "empty set".
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(Vec::new());
+    }
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().unwrap_or_default();
@@ -282,13 +287,48 @@ fn record_payload(record: &DnsRecordInput) -> Value {
     obj
 }
 
+/// Adds one record value to its type+name record set.
+///
+/// GoDaddy's edge now answers `PATCH /v1/domains/{domain}/records` with
+/// `501 Unsupported Request`, so instead of PATCH we read the current
+/// type+name set, append the new value and PUT the whole set back (the same
+/// endpoint `delete_record` already uses). Same GET→PUT race tradeoff.
 pub fn add_record(account: &AccountWithSecret, domain: &str, record: &DnsRecordInput) -> Result<(), String> {
-    let url = format!("{BASE_URL}/v1/domains/{}/records", urlencode(domain));
-    let body = serde_json::json!([record_payload(record)]);
+    let name = to_api_name(&record.subdomain);
+    let url = record_set_url(domain, &record.type_, &name);
+    let current = get_record_set(account, domain, &record.type_, &name)?;
+
+    if current
+        .iter()
+        .any(|r| r.get("data").and_then(|d| d.as_str()) == Some(record.value.as_str()))
+    {
+        return Err(format!(
+            "{} {} {} already exists on {domain}.",
+            record.type_, name, record.value
+        ));
+    }
+
+    let mut payload: Vec<Value> = current
+        .into_iter()
+        .map(|mut r| {
+            if let Some(obj) = r.as_object_mut() {
+                obj.remove("type");
+                obj.remove("name");
+            }
+            r
+        })
+        .collect();
+    let mut new_obj = record_payload(record);
+    if let Some(obj) = new_obj.as_object_mut() {
+        obj.remove("type");
+        obj.remove("name");
+    }
+    payload.push(new_obj);
+
     let resp = client()
-        .patch(&url)
+        .put(&url)
         .header("Authorization", auth_header(account))
-        .json(&body)
+        .json(&payload)
         .send()
         .map_err(|e| e.to_string())?;
     if !resp.status().is_success() {

@@ -13,6 +13,7 @@ mod kerneltune_screen;
 mod logs_screen;
 mod mouse;
 mod mysql_screen;
+mod native_ssh;
 mod postgresql_screen;
 mod priv_picker;
 mod sshuser_screen;
@@ -128,6 +129,9 @@ struct App {
     update_rx: mpsc::Receiver<String>,
     /// `u` on the home screen: quit, then `main` runs `atk update`.
     update_requested: bool,
+    /// Quitting was requested while native SSH sessions are still open;
+    /// the next key decides.
+    confirm_quit: bool,
 }
 
 /// `Down` events at the same cell within this long of each other are
@@ -158,6 +162,7 @@ impl App {
             mouse_enabled: false,
             update_rx: crate::updater::spawn_check(),
             update_requested: false,
+            confirm_quit: false,
         }
     }
 
@@ -280,6 +285,13 @@ impl App {
     /// character is then fed through the normal per-field key handling, so
     /// it lands exactly where typing would.
     fn handle_paste(&mut self, text: &str) {
+        if self.confirm_quit {
+            return;
+        }
+        // An embedded terminal wants the text verbatim, line breaks and all.
+        if self.screen == Screen::EasySsh && self.easyssh.as_mut().is_some_and(|s| s.paste(text)) {
+            return;
+        }
         for c in normalize_paste(text).chars() {
             self.handle_key(KeyEvent::new(crossterm::event::KeyCode::Char(c), KeyModifiers::NONE));
         }
@@ -296,6 +308,9 @@ impl App {
 
     fn handle_mouse(&mut self, me: MouseEvent) {
         use crossterm::event::{MouseButton, MouseEventKind};
+        if self.confirm_quit {
+            return;
+        }
         match me.kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 let now = Instant::now();
@@ -376,9 +391,48 @@ impl App {
         }
     }
 
-    fn handle_key(&mut self, key: KeyEvent) {
-        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == crossterm::event::KeyCode::Char('c') {
+    fn open_sessions(&self) -> usize {
+        self.easyssh.as_ref().map_or(0, |s| s.open_sessions())
+    }
+
+    /// Quits, unless that would cut off open SSH sessions — then it asks.
+    fn request_quit(&mut self) {
+        if self.open_sessions() > 0 {
+            self.confirm_quit = true;
+        } else {
             self.should_quit = true;
+        }
+    }
+
+    /// Whether a native SSH session is on screen, i.e. new content can show
+    /// up at any moment rather than only in response to a key.
+    fn shows_session(&self) -> bool {
+        self.screen == Screen::EasySsh && self.easyssh.as_ref().is_some_and(|s| s.shows_session())
+    }
+
+    fn handle_key(&mut self, key: KeyEvent) {
+        let ctrl_c = key.modifiers.contains(KeyModifiers::CONTROL) && key.code == crossterm::event::KeyCode::Char('c');
+
+        if self.confirm_quit {
+            self.confirm_quit = false;
+            if ctrl_c || matches!(key.code, crossterm::event::KeyCode::Char('y') | crossterm::event::KeyCode::Enter) {
+                self.should_quit = true;
+            } else {
+                self.update_requested = false;
+            }
+            return;
+        }
+
+        // An embedded terminal gets every key, atk's global ones included.
+        if self.screen == Screen::EasySsh {
+            if let Some(s) = self.easyssh.as_mut().filter(|s| s.captures_keys()) {
+                s.handle_key(key);
+                return;
+            }
+        }
+
+        if ctrl_c {
+            self.request_quit();
             return;
         }
 
@@ -408,12 +462,12 @@ impl App {
         match self.screen {
             Screen::Home => {
                 if key.code == crossterm::event::KeyCode::Esc || key.code == crossterm::event::KeyCode::Char('q') {
-                    self.should_quit = true;
+                    self.request_quit();
                     return;
                 }
                 if key.code == crossterm::event::KeyCode::Char('u') && self.home.update.is_some() {
                     self.update_requested = true;
-                    self.should_quit = true;
+                    self.request_quit();
                     return;
                 }
                 if let Some(target) = self.home.handle_key(key) {
@@ -550,6 +604,44 @@ impl App {
                 }
             }
         }
+        if self.confirm_quit {
+            draw_quit_confirm(f, self.open_sessions(), area);
+        }
+    }
+}
+
+fn draw_quit_confirm(f: &mut ratatui::Frame, sessions: usize, area: Rect) {
+    use ratatui::widgets::{Clear, Paragraph};
+    use widgets::{accent, bg2, centered_rect, fg, title_color};
+
+    let modal_area = centered_rect(62, 6, area);
+    f.render_widget(Clear, modal_area);
+    f.render_widget(
+        Paragraph::new(format!("Open SSH sessions: {sessions}. Quitting disconnects them\nand cancels their file transfers.\n\nEnter / y quit  \u{2022}  any other key cancel"))
+            .block(Block::bordered().title(" Quit atk? ").title_style(Style::default().fg(title_color())).border_style(Style::default().fg(accent())))
+            .style(Style::default().fg(fg()).bg(bg2())),
+        modal_area,
+    );
+}
+
+/// Waits for the next terminal event, up to the normal idle tick. While an
+/// SSH session is on screen it also returns as soon as there's new output,
+/// so typing in it feels immediate.
+fn wait_for_event(app: &App) -> io::Result<bool> {
+    const TICK: Duration = Duration::from_millis(100);
+    const SESSION_POLL: Duration = Duration::from_millis(8);
+
+    if !app.shows_session() {
+        return event::poll(TICK);
+    }
+    let deadline = Instant::now() + TICK;
+    loop {
+        if event::poll(SESSION_POLL)? {
+            return Ok(true);
+        }
+        if app.easyssh.as_ref().is_some_and(|s| s.take_dirty()) || Instant::now() >= deadline {
+            return Ok(false);
+        }
     }
 }
 
@@ -581,7 +673,7 @@ fn run_app<B: ratatui::backend::Backend + io::Write>(terminal: &mut Terminal<B>,
         app.tick();
         terminal.draw(|f| app.draw(f))?;
 
-        if event::poll(Duration::from_millis(100))? {
+        if wait_for_event(app)? {
             match event::read()? {
                 Event::Key(key) => app.handle_key(key),
                 Event::Paste(text) => app.handle_paste(&text),
